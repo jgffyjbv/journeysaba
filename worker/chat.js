@@ -43,6 +43,53 @@ function json(obj, status, cors) {
 
 export default {
   async fetch(request, env) {
+    // Internal picture-making for the Journeys office (reached only through the
+    // journeysaba-forms service binding + shared IMG_KEY; same OpenAI key, so
+    // pictures run on the practice's own account like the chat does).
+    if (new URL(request.url).pathname === '/img' && request.method === 'POST') {
+      const k = request.headers.get('x-img-key') || '';
+      if (!env.IMG_KEY || k.length < 10 || k !== env.IMG_KEY) return new Response('forbidden', { status: 403 });
+      let b = {};
+      try { b = await request.json(); } catch (e) {}
+      const prompt = String(b.prompt || '').trim().slice(0, 1500);
+      if (prompt.length < 5) return new Response(JSON.stringify({ error: 'no prompt' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+      if (prompt === '__models__') {
+        const mr = await fetch('https://api.openai.com/v1/models', { headers: { Authorization: 'Bearer ' + env.OPENAI_API_KEY } });
+        const md = await mr.json();
+        const ids = (md && md.data || []).map((x) => x.id).sort();
+        return new Response(JSON.stringify({ models: ids }), { headers: { 'Content-Type': 'application/json' } });
+      }
+      try {
+        // Not every OpenAI account has the same image models - try newest first.
+        const square = b.size === '1024x1024';
+        const tries = [
+          { model: 'gpt-image-2.6-flare', size: square ? '1024x1024' : '1536x1024', quality: b.quality === 'low' ? 'low' : 'medium', n: 1 },
+          { model: 'gpt-image-2', size: square ? '1024x1024' : '1536x1024', quality: b.quality === 'low' ? 'low' : 'medium', n: 1 },
+          { model: 'dall-e-3', size: square ? '1024x1024' : '1792x1024', quality: 'standard', n: 1 },
+        ];
+        let lastErr = 'no image';
+        for (const bodyArgs of tries) {
+          const r = await fetch('https://api.openai.com/v1/images/generations', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + env.OPENAI_API_KEY },
+            body: JSON.stringify({ prompt, ...bodyArgs }),
+            signal: AbortSignal.timeout(90000),
+          });
+          const d = await r.json();
+          const item = d && d.data && d.data[0];
+          if (item && item.b64_json) return new Response(Uint8Array.from(atob(item.b64_json), (c) => c.charCodeAt(0)), { headers: { 'Content-Type': 'image/png' } });
+          if (item && item.url) {
+            const ir = await fetch(item.url, { signal: AbortSignal.timeout(30000) });
+            if (ir.ok) return new Response(ir.body, { headers: { 'Content-Type': 'image/png' } });
+          }
+          lastErr = (d && d.error && d.error.message) || lastErr;
+          if (!/does not exist|not found|model|parameter/i.test(lastErr)) break;
+        }
+        return new Response(JSON.stringify({ error: lastErr }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+      } catch (e) {
+        return new Response(JSON.stringify({ error: String(e && e.message || e).slice(0, 150) }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+      }
+    }
     const origin = request.headers.get('Origin') || '';
     const okOrigin = ALLOWED_ORIGINS.includes(origin);
     const cors = {
